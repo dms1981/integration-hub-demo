@@ -2,6 +2,7 @@ import * as THREE from 'three';
 import { createSculptureGeometry } from './geometry';
 import { PALETTES, type PaletteColors } from './palettes';
 import { MAX_SHATTERS, type ShatterUniformPayload } from './shatter';
+import { MAX_WAKE_NODES, type WakeUniformPayload } from './wake';
 import sculptureVert from './shaders/sculpture.vert.glsl?raw';
 import sculptureFrag from './shaders/sculpture.frag.glsl?raw';
 
@@ -21,6 +22,8 @@ interface SculptureUniforms {
   uShatterAge: THREE.IUniform<Float32Array>;
   uShatterSeed: THREE.IUniform<Float32Array>;
   uShatterStrength: THREE.IUniform<Float32Array>;
+  uWakePos: THREE.IUniform<THREE.Vector4[]>;
+  uWakeVel: THREE.IUniform<THREE.Vector4[]>;
 }
 
 export class KineticSculpture {
@@ -50,6 +53,12 @@ export class KineticSculpture {
       uShatterAge: { value: new Float32Array(MAX_SHATTERS).fill(-1) },
       uShatterSeed: { value: new Float32Array(MAX_SHATTERS) },
       uShatterStrength: { value: new Float32Array(MAX_SHATTERS) },
+      uWakePos: {
+        value: Array.from({ length: MAX_WAKE_NODES }, () => new THREE.Vector4(0, 1.0, 0, -1)),
+      },
+      uWakeVel: {
+        value: Array.from({ length: MAX_WAKE_NODES }, () => new THREE.Vector4(0, 0, 0, 0)),
+      },
     };
 
     this.material = new THREE.ShaderMaterial({
@@ -75,6 +84,7 @@ export class KineticSculpture {
     palette: PaletteColors,
     corePulse: number,
     shatterPayload?: ShatterUniformPayload,
+    wakePayload?: WakeUniformPayload,
   ): void {
     this.uniforms.uTime.value = time;
     this.uniforms.uFromFormation.value = fromIdx;
@@ -98,6 +108,16 @@ export class KineticSculpture {
         ages[i] = shatterPayload.ages[i];
         seeds[i] = shatterPayload.seeds[i];
         strengths[i] = shatterPayload.strengths[i];
+      }
+    }
+
+    if (wakePayload) {
+      const wakePositions = this.uniforms.uWakePos.value;
+      const wakeVelocities = this.uniforms.uWakeVel.value;
+
+      for (let i = 0; i < MAX_WAKE_NODES; i++) {
+        wakePositions[i].copy(wakePayload.positions[i]);
+        wakeVelocities[i].copy(wakePayload.velocities[i]);
       }
     }
   }

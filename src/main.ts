@@ -8,6 +8,7 @@ import { ChoreographyController, FORMATION_COUNT } from './sculpture/choreograph
 import { CUBE_COUNT } from './sculpture/geometry';
 import { PALETTES, createMutablePalette, sampleBlendedPalette } from './sculpture/palettes';
 import { ShatterController } from './sculpture/shatter';
+import { PointerWakeController, type WakeSampleInput } from './sculpture/wake';
 
 export interface SculptureStateOptions {
   fromFormation?: number;
@@ -37,12 +38,16 @@ export interface SculptureInspectionState {
   cubeCount: number;
   activeShatters: number;
   shatterEnergy: number;
+  activeWakeNodes: number;
+  wakeEnergy: number;
 }
 
 export interface SculptureDebugAPI {
   setState(opts: SculptureStateOptions): SculptureInspectionState;
   triggerShatter(ndcX?: number, ndcY?: number): { x: number; y: number; z: number };
   setShatterState(opts: ShatterStateOptions | null): SculptureInspectionState;
+  swipeWake(ndcX?: number, ndcY?: number, weight?: number): { x: number; y: number; z: number };
+  setWakeState(samples: WakeSampleInput[] | null): SculptureInspectionState;
   resume(): void;
   getState(): SculptureInspectionState;
 }
@@ -84,6 +89,8 @@ const choreography = new ChoreographyController(0);
 const blendedPalette = createMutablePalette(PALETTES[0]);
 const shatter = new ShatterController();
 let shatterFrozen = false;
+const wake = new PointerWakeController();
+let wakeFrozen = false;
 
 const raycaster = new THREE.Raycaster();
 const tempNdc = new THREE.Vector2();
@@ -92,6 +99,7 @@ const sculptureSphere = new THREE.Sphere(sculptureCenter, 8.2);
 const impactPlane = new THREE.Plane();
 const tempNormal = new THREE.Vector3();
 const tempImpact = new THREE.Vector3();
+const tempWakePos = new THREE.Vector3();
 const tempOffset = new THREE.Vector3();
 
 const sculpture = new KineticSculpture(blendedPalette);
@@ -135,6 +143,26 @@ function projectNdcToImpact(ndcX: number, ndcY: number, out: THREE.Vector3): THR
   return out;
 }
 
+function projectNdcToWakePlane(ndcX: number, ndcY: number, out: THREE.Vector3): THREE.Vector3 {
+  cameraRig.camera.updateMatrixWorld();
+  raycaster.setFromCamera(tempNdc.set(ndcX, ndcY), cameraRig.camera);
+
+  cameraRig.camera.getWorldDirection(tempNormal).negate();
+  impactPlane.setFromNormalAndCoplanarPoint(tempNormal, sculptureCenter);
+
+  if (raycaster.ray.intersectPlane(impactPlane, out) === null) {
+    return out.copy(sculptureCenter);
+  }
+
+  tempOffset.subVectors(out, sculptureCenter);
+  if (tempOffset.lengthSq() > 18.0 * 18.0) {
+    tempOffset.setLength(18.0);
+    out.copy(sculptureCenter).add(tempOffset);
+  }
+
+  return out;
+}
+
 function syncScene(): void {
   sampleBlendedPalette(
     choreography.fromFormation,
@@ -144,7 +172,11 @@ function syncScene(): void {
   );
 
   const impactEnergy = shatter.impactEnergy;
-  const stagePulse = Math.min(choreography.energyPulse + impactEnergy * 0.45, 1.0);
+  const wakeEnergy = wake.wakeEnergy;
+  const stagePulse = Math.min(
+    choreography.energyPulse + impactEnergy * 0.45 + wakeEnergy * 0.16,
+    1.0,
+  );
 
   sculpture.update(
     choreography.elapsedTime,
@@ -154,6 +186,7 @@ function syncScene(): void {
     blendedPalette,
     choreography.energyPulse,
     shatter.uniformPayload,
+    wake.uniformPayload,
   );
 
   stage.update(
@@ -164,7 +197,7 @@ function syncScene(): void {
     shatter.latestAge,
   );
 
-  postProcessing.setBloomStrength(0.48 + impactEnergy * 0.16);
+  postProcessing.setBloomStrength(0.48 + impactEnergy * 0.16 + wakeEnergy * 0.07);
   postProcessing.setChromaticAberration(0.0014 + impactEnergy * 0.0010);
 }
 
@@ -179,6 +212,8 @@ function getInspectionState(): SculptureInspectionState {
     cubeCount: CUBE_COUNT,
     activeShatters: shatter.activeCount,
     shatterEnergy: shatter.impactEnergy,
+    activeWakeNodes: wake.activeCount,
+    wakeEnergy: wake.wakeEnergy,
   };
 }
 
@@ -248,6 +283,26 @@ function handlePointerDown(event: PointerEvent): void {
 
 function handlePointerCancel(): void {
   activePointer = null;
+  wake.endStroke();
+}
+
+function handlePointerMove(event: PointerEvent): void {
+  const rect = renderer.domElement.getBoundingClientRect();
+  if (rect.width <= 0 || rect.height <= 0) {
+    return;
+  }
+
+  const ndcX = ((event.clientX - rect.left) / rect.width) * 2 - 1;
+  const ndcY = -(((event.clientY - rect.top) / rect.height) * 2 - 1);
+  const weight = event.pointerType === 'mouse' && event.buttons !== 0 ? 0.55 : 1.0;
+
+  projectNdcToWakePlane(ndcX, ndcY, tempWakePos);
+  wakeFrozen = false;
+  wake.addSample(tempWakePos, performance.now(), weight);
+}
+
+function handlePointerLeave(): void {
+  wake.endStroke();
 }
 
 function handlePointerUp(event: PointerEvent): void {
@@ -277,9 +332,12 @@ function handlePointerUp(event: PointerEvent): void {
 
 window.addEventListener('resize', handleResize);
 window.addEventListener('keydown', handleKeyDown);
+window.addEventListener('blur', handlePointerLeave);
 renderer.domElement.addEventListener('pointerdown', handlePointerDown);
+renderer.domElement.addEventListener('pointermove', handlePointerMove);
 renderer.domElement.addEventListener('pointerup', handlePointerUp);
 renderer.domElement.addEventListener('pointercancel', handlePointerCancel);
+renderer.domElement.addEventListener('pointerleave', handlePointerLeave);
 
 window.__SCULPTURE__ = {
   setState(opts: SculptureStateOptions): SculptureInspectionState {
@@ -361,8 +419,32 @@ window.__SCULPTURE__ = {
     return getInspectionState();
   },
 
+  swipeWake(ndcX = 0, ndcY = 0, weight = 1.0): { x: number; y: number; z: number } {
+    projectNdcToWakePlane(ndcX, ndcY, tempWakePos);
+    wakeFrozen = false;
+    wake.addSample(tempWakePos, performance.now(), weight);
+    syncScene();
+    postProcessing.render();
+    return { x: tempWakePos.x, y: tempWakePos.y, z: tempWakePos.z };
+  },
+
+  setWakeState(samples: WakeSampleInput[] | null): SculptureInspectionState {
+    if (samples === null) {
+      wake.clear();
+      wakeFrozen = false;
+    } else {
+      wake.setDeterministicTrail(samples);
+      wakeFrozen = true;
+    }
+
+    syncScene();
+    postProcessing.render();
+    return getInspectionState();
+  },
+
   resume(): void {
     shatterFrozen = false;
+    wakeFrozen = false;
     choreography.setPaused(false);
     cameraRig.resumeAuto();
   },
@@ -387,6 +469,9 @@ function animate(now: number): void {
   if (!shatterFrozen) {
     shatter.update(dt);
   }
+  if (!wakeFrozen) {
+    wake.update(dt);
+  }
   cameraRig.update(dt, choreography.elapsedTime, choreography.cameraPreset);
   syncScene();
   postProcessing.render();
@@ -398,9 +483,12 @@ window.addEventListener('beforeunload', () => {
   window.cancelAnimationFrame(rafId);
   window.removeEventListener('resize', handleResize);
   window.removeEventListener('keydown', handleKeyDown);
+  window.removeEventListener('blur', handlePointerLeave);
   renderer.domElement.removeEventListener('pointerdown', handlePointerDown);
+  renderer.domElement.removeEventListener('pointermove', handlePointerMove);
   renderer.domElement.removeEventListener('pointerup', handlePointerUp);
   renderer.domElement.removeEventListener('pointercancel', handlePointerCancel);
+  renderer.domElement.removeEventListener('pointerleave', handlePointerLeave);
   postProcessing.dispose();
   cameraRig.dispose();
   stage.dispose();

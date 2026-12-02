@@ -15,6 +15,8 @@ uniform vec3 uShatterOrigin[3];
 uniform float uShatterAge[3];
 uniform float uShatterSeed[3];
 uniform float uShatterStrength[3];
+uniform vec4 uWakePos[16];
+uniform vec4 uWakeVel[16];
 
 varying vec3 vWorldPos;
 varying vec3 vWorldNormal;
@@ -566,6 +568,74 @@ void main() {
   // Float sculpture gracefully above the obsidian gallery floor
   finalPos.y += 1.0;
 
+  vec3 totalWakeDisp = vec3(0.0);
+  vec3 totalWakeSpinAxis = vec3(0.0);
+  float totalWakeSpin = 0.0;
+  float totalWakeGlow = 0.0;
+
+  for (int k = 0; k < 16; k++) {
+    float wAge = uWakePos[k].w;
+    float wStr = uWakeVel[k].w;
+    if (wAge >= 0.0 && wAge < 1.65 && wStr > 0.001) {
+      float u = clamp(wAge / 1.65, 0.0, 1.0);
+      float env = smoothstep(0.0, 0.06, u) * pow(max(1.0 - u, 0.0001), 1.85) * wStr;
+
+      vec3 nodePos = uWakePos[k].xyz;
+      vec3 camToNode = nodePos - cameraPosition;
+      float nodeDepth = max(length(camToNode), 0.001);
+      vec3 rayDir = camToNode / nodeDepth;
+
+      vec3 diff = finalPos - nodePos;
+      float depthAlong = dot(diff, rayDir);
+      vec3 perpVec = diff - rayDir * depthAlong;
+      float perpDist = length(perpVec);
+
+      // View-aligned ellipsoidal fluid kernel so cubes along the cursor sightline part & swirl with 3D parallax
+      float effDist = length(vec2(perpDist, depthAlong * 0.36));
+      float rad = 2.05 + u * 1.35;
+      float spatial = exp(-pow(effDist / rad, 2.0));
+      float w = spatial * env;
+
+      if (w > 0.002) {
+        vec3 velDir = safeNormalize(uWakeVel[k].xyz, vec3(1.0, 0.0, 0.0));
+        vec3 awayDir = safeNormalize(perpVec, safeNormalize(aSeed.xyz - 0.5, vec3(0.0, 1.0, 0.0)));
+        vec3 eddyDir = safeNormalize(cross(velDir, awayDir), vec3(0.0, 1.0, 0.0));
+
+        // 1. Laminar lateral parting + 2. Streamline swipe drag + 3. Coherent hydrodynamic vortex curl
+        float partMask = 0.22 + 0.78 * smoothstep(0.0, 0.95, perpDist);
+        float swirlPhase = sin(u * PI + dot(finalPos, velDir) * 0.24 + aSeed.x * 0.38);
+        vec3 nodeDisp = awayDir * (2.35 * partMask * w)
+          + velDir * (1.75 * w)
+          + eddyDir * (0.95 * swirlPhase * w);
+        totalWakeDisp += nodeDisp;
+
+        totalWakeSpinAxis += eddyDir * w;
+        totalWakeSpin += w * (0.85 + 0.35 * aSeed.z);
+        totalWakeGlow += w * (0.38 + 0.62 * (1.0 - u));
+      }
+    }
+  }
+
+  float wakeDispLen = length(totalWakeDisp);
+  mat3 wakeRot = mat3(1.0);
+  if (wakeDispLen > 0.0001) {
+    // Soft compression keeps overlapping multi-node trails silky and bounded
+    float compressedWake = wakeDispLen / (1.0 + wakeDispLen / 5.2);
+    finalPos += totalWakeDisp * (compressedWake / wakeDispLen);
+    finalPos.y = max(finalPos.y, -12.2 + 0.4 * sin(aSeed.x * TAU));
+
+    if (totalWakeSpin > 0.001) {
+      float wakeAngle = min(totalWakeSpin * 1.20, 1.95);
+      wakeRot = rotateAxis(totalWakeSpinAxis, wakeAngle);
+    }
+  }
+
+  // Smooth exponential saturation prevents whiteout where trail nodes overlap while keeping a crisp neon wake
+  float wakeGlow = 1.0 - exp(-totalWakeGlow * 0.38);
+  finalScale *= (1.0 + 0.11 * wakeGlow);
+  finalColorParam = clamp(finalColorParam + wakeGlow * 0.22, 0.0, 1.0);
+  finalEnergy = min(finalEnergy + wakeGlow * 0.46, 1.48);
+
   vec3 totalShatterDisp = vec3(0.0);
   mat3 shatterRot = mat3(1.0);
   float totalShockGlow = 0.0;
@@ -652,7 +722,7 @@ void main() {
   finalEnergy = min(finalEnergy + clamp(totalShockGlow, 0.0, 1.22), 1.65);
 
   float axialRoll = aSeed.z * TAU + uTime * (0.28 + 0.35 * aSeed.y) + cascadeArc * 2.4;
-  mat3 cubeBasis = shatterRot * basisFromDir(finalDir, axialRoll);
+  mat3 cubeBasis = shatterRot * wakeRot * basisFromDir(finalDir, axialRoll);
 
   vec3 localVertex = cubeBasis * (position * vec3(finalScale));
   vec3 displacedPos = finalPos + localVertex;
